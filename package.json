@@ -1,0 +1,27 @@
+{
+  "name": "agent-visual-runtime",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Agent Visual Runtime — state-driven local avatar engine",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "server": "tsx server/server.ts",
+    "dev:all": "concurrently -k -n web,ws -c green,cyan \"npm run dev\" \"npm run server\""
+  },
+  "dependencies": {
+    "@mediapipe/tasks-vision": "^0.10.34",
+    "@types/delaunator": "^5.0.3",
+    "delaunator": "^5.1.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "concurrently": "^9.1.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.0"
+  }
+}
