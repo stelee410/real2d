@@ -87,9 +87,20 @@ export class MotionEngine {
     }
   }
 
+  // When non-null, replaces the random speaking flap — the mouth-open
+  // target follows this 0..1 amplitude directly. Used by audio-driven
+  // playback (and later TTS) so the upper / lower lip motion tracks
+  // actual loudness instead of a synthetic oscillator.
+  public audioAmplitude: number | null = null;
+
   private applyMouth(params: ExpressionParams, dt: number): void {
     const m = this.mouth;
-    if (this.speaking) {
+    if (this.audioAmplitude !== null) {
+      // Audio-driven open. 0.75 cap so peaks don't gape; the smoothed
+      // target eases toward amp on the audio sampling cadence.
+      const target = clamp(this.audioAmplitude * 0.75, 0, 0.85);
+      m.open += (target - m.open) * Math.min(1, dt / 80);
+    } else if (this.speaking) {
       m.phase += dt;
       // Two-frequency flap so it doesn't look mechanical.
       const a = Math.sin(m.phase * 0.018) * 0.55;

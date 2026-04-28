@@ -42,12 +42,56 @@ export const SPRITE_KEYS: SpriteKey[] = [
 
 export type SpriteSet = Record<SpriteKey, IdentityProfile>;
 
+// Phoneme sprites are used only by the say-a / say-o / say-ee test
+// buttons to inspect individual viseme shapes — they do NOT participate
+// in the production talking-overlay pipeline. Production talking uses a
+// single `exp_open` sprite (see TalkProfile below) cross-faded against
+// the base emotion sprite by audio amplitude. Cycling between visemes
+// always read as ghost / flicker; one fixed open-mouth texture doesn't.
+export type PhonemeKey = "exp_a" | "exp_ee" | "exp_o";
+export const PHONEME_KEYS: PhonemeKey[] = ["exp_a", "exp_ee", "exp_o"];
+export type PhonemeSet = Partial<Record<PhonemeKey, IdentityProfile>>;
+
+// The single open-mouth sprite used during real speech. Independent of
+// PhonemeKey so the two concerns stay separate (test/inspection vs.
+// production lip-sync).
+export const TALK_KEY = "exp_open" as const;
+export type TalkKey = typeof TALK_KEY;
+
+// Horizontal-only stretch applied to phoneme overlays on top of the
+// uniform scale. 1.0 = no extra pull. Bump above 1.0 to widen vowel
+// shapes a hair without scaling y.
+const PHONEME_STRETCH_X = 1.0;
+
+// Per-phoneme fit strategy.
+//   "mouth": uniform scale so phoneme mouth corners land on base mouth
+//            corners. Right for visemes whose source image draws a
+//            wider-than-rest mouth (exp_a, exp_ee) — without this they
+//            render oversized.
+//   "face":  uniform scale so phoneme face matches base face size.
+//            Right for visemes with naturally narrower mouths (exp_o) —
+//            mouth-width matching would scale them UP and make the
+//            puckered shape read as oversized.
+const PHONEME_FIT_MODE: Record<PhonemeKey, "mouth" | "face"> = {
+  exp_a: "mouth",
+  exp_ee: "face",
+  exp_o: "face",
+};
+
 export class SpriteRenderer implements Renderer {
   private ctx: CanvasRenderingContext2D;
   private canvasW: number;
   private canvasH: number;
   private dpr: number;
-  private fits: Record<SpriteKey, FitTransform>;
+  // Per-emotion-key fit transforms (face-center aligned). Phoneme fits are
+  // computed dynamically per frame in draw() because they need to align to
+  // whichever emotion sprite is active right now (their mouth has to land
+  // exactly on that sprite's mouth, not on neutral's, to avoid drift).
+  private fits: Record<string, FitTransform> = {};
+  // Face height in canvas pixels (derived from neutral). Used by the
+  // "face"-mode phoneme fit so visemes whose source mouths are narrower
+  // than rest (exp_o, exp_ee) don't get scaled up.
+  private canvasFaceSize = 0;
   private prevSprite: SpriteKey | null = null;
   private currSprite: SpriteKey = "neutral";
   private transition = 1;
@@ -57,6 +101,26 @@ export class SpriteRenderer implements Renderer {
   // sprite). Lerps toward target each frame so it fades in/out smoothly.
   private currentEmotion: Emotion = "neutral";
   private blushAlpha = 0;
+  // Lip-sync state.
+  //   speakingFade — 0..1, drives the talk-sprite overlay alpha and is
+  //                  also handy for any other speech-gated effects.
+  //                  Lerps toward `speaking` (binary) or `audioAmplitude`
+  //                  depending on whether audio is driving.
+  //   talkSprite   — the single open-mouth sprite that fades in over
+  //                  the base emotion sprite during speech. No cycling.
+  //   phonemes     — separate test-only set used by setForcedPhoneme()
+  //                  for the say-* inspection buttons.
+  //   forcedPhoneme — when non-null (test mode), the talk sprite is
+  //                  bypassed and the chosen viseme is rendered instead.
+  private phonemes: PhonemeSet | undefined;
+  private talkSprite: IdentityProfile | undefined;
+  private speaking = false;
+  private speakingFade = 0;
+  private forcedPhoneme: PhonemeKey | null = null;
+  // When true, speakingFade tracks audioAmplitude; otherwise it tracks
+  // the binary `speaking` flag.
+  private audioDriven = false;
+  private audioAmplitude = 0;
   // Shared offscreen canvas. Each sprite is rendered here at full opacity
   // first, then blitted to the main canvas with the desired alpha. This
   // prevents the per-triangle clip inflation (0.5 px overlap) from creating
@@ -65,8 +129,19 @@ export class SpriteRenderer implements Renderer {
   // edges darker than their interior.
   private offscreen: HTMLCanvasElement;
   private offscreenCtx: CanvasRenderingContext2D;
+  // Separate canvas for building the dual-zone phoneme mask each frame
+  // (sharp alpha=1 inner core + soft blurred outer halo). Has to be
+  // separate from `offscreen` so we can layer a sharp draw over a blurred
+  // draw without the blur filter affecting both.
+  private maskCanvas: HTMLCanvasElement;
+  private maskCtx: CanvasRenderingContext2D;
 
-  constructor(canvas: HTMLCanvasElement, private set: SpriteSet) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    private set: SpriteSet,
+    phonemes?: PhonemeSet,
+    talk?: IdentityProfile,
+  ) {
     const ctx = canvas.getContext("2d");
     if (!ctx) throw new Error("Canvas 2D context unavailable");
     this.ctx = ctx;
@@ -79,6 +154,16 @@ export class SpriteRenderer implements Renderer {
     const oc = this.offscreen.getContext("2d");
     if (!oc) throw new Error("offscreen 2D context unavailable");
     this.offscreenCtx = oc;
+    this.maskCanvas = document.createElement("canvas");
+    this.maskCanvas.width = this.canvasW;
+    this.maskCanvas.height = this.canvasH;
+    const mc = this.maskCanvas.getContext("2d");
+    if (!mc) throw new Error("mask 2D context unavailable");
+    this.maskCtx = mc;
+    if (phonemes && Object.values(phonemes).some((p) => p)) {
+      this.phonemes = phonemes;
+    }
+    this.talkSprite = talk;
     this.fits = this.computeFits();
   }
 
@@ -87,17 +172,25 @@ export class SpriteRenderer implements Renderer {
     this.canvasH = canvas.height;
     this.offscreen.width = this.canvasW;
     this.offscreen.height = this.canvasH;
+    this.maskCanvas.width = this.canvasW;
+    this.maskCanvas.height = this.canvasH;
     this.fits = this.computeFits();
   }
 
   destroy(): void {
-    for (const key of SPRITE_KEYS) {
+    const closeBitmap = (p: IdentityProfile | undefined): void => {
+      if (!p) return;
       try {
-        this.set[key].imageBitmap.close();
+        p.imageBitmap.close();
       } catch {
         /* old browsers */
       }
+    };
+    for (const key of SPRITE_KEYS) closeBitmap(this.set[key]);
+    if (this.phonemes) {
+      for (const k of PHONEME_KEYS) closeBitmap(this.phonemes[k]);
     }
+    closeBitmap(this.talkSprite);
   }
 
   setEmotion(e: Emotion): void {
@@ -111,7 +204,42 @@ export class SpriteRenderer implements Renderer {
     }
   }
 
-  private computeFits(): Record<SpriteKey, FitTransform> {
+  setSpeaking(b: boolean): void {
+    this.speaking = b;
+  }
+
+  // Pin the active phoneme to a specific viseme (or pass null to release
+  // back to the random cycle). Caller is responsible for setSpeaking
+  // toggling around the call.
+  setForcedPhoneme(key: PhonemeKey | null): void {
+    if (key && this.phonemes && this.phonemes[key]) {
+      this.forcedPhoneme = key;
+    } else {
+      this.forcedPhoneme = null;
+    }
+  }
+
+  // Drive the mouth-open amplitude from an external 0..1 signal (audio
+  // RMS, TTS viseme weight). While in audio-driven mode the binary
+  // `speaking` lerp is bypassed.
+  setAudioAmplitude(amp: number): void {
+    this.audioDriven = true;
+    this.audioAmplitude = Math.max(0, Math.min(1, amp));
+  }
+
+  clearAudioDrive(): void {
+    this.audioDriven = false;
+    this.audioAmplitude = 0;
+  }
+
+  // Replace (or clear) the open-mouth talk sprite at runtime — used
+  // when the demo uploads a new exp_open texture without rebuilding
+  // the renderer.
+  setTalkSprite(profile: IdentityProfile | undefined): void {
+    this.talkSprite = profile;
+  }
+
+  private computeFits(): Record<string, FitTransform> {
     const cssW = this.canvasW / this.dpr;
     const cssH = this.canvasH / this.dpr;
     const ref = this.set.neutral;
@@ -124,18 +252,69 @@ export class SpriteRenderer implements Renderer {
     const canvasFaceY = refFC.y * refScale + refOY;
     const refFaceSize = computeFaceSize(ref);
     const canvasFaceSize = refFaceSize * refScale;
+    this.canvasFaceSize = canvasFaceSize;
 
-    const fits = {} as Record<SpriteKey, FitTransform>;
-    for (const key of SPRITE_KEYS) {
-      const s = this.set[key];
-      const sFaceSize = computeFaceSize(s);
+    const fits: Record<string, FitTransform> = {};
+    const fitFor = (p: IdentityProfile): FitTransform => {
+      const sFaceSize = computeFaceSize(p);
       const scale = canvasFaceSize / sFaceSize;
-      const sFC = s.headPose.faceCenter;
-      const ox = canvasFaceX - sFC.x * scale;
-      const oy = canvasFaceY - sFC.y * scale;
-      fits[key] = { scale, ox, oy };
+      const sFC = p.headPose.faceCenter;
+      return {
+        scale,
+        ox: canvasFaceX - sFC.x * scale,
+        oy: canvasFaceY - sFC.y * scale,
+      };
+    };
+    for (const key of SPRITE_KEYS) {
+      fits[key] = fitFor(this.set[key]);
     }
     return fits;
+  }
+
+  // Mouth-aligned fit for any overlay sprite (phoneme inspection or
+  // talk sprite). Computed each frame so the overlay's mouth lands
+  // exactly on the currently-active emotion sprite's mouth.
+  //
+  // Two scale modes:
+  //   "mouth": uniform scale = baseMouthW / overlayMouthW. Use when the
+  //            source overlay draws a wider-than-rest mouth (exp_a) so
+  //            its mouth corners land on the base mouth corners.
+  //   "face":  uniform scale = canvasFaceSize / overlayFaceSize. Use
+  //            when the overlay's mouth is naturally narrower or near
+  //            the base mouth width (exp_o, exp_ee, exp_open) —
+  //            mouth-width matching would scale these UP unnecessarily.
+  // PHONEME_STRETCH_X applies a small horizontal-only stretch on top
+  // of either mode (currently 1.0 = none).
+  private overlayFitFor(
+    profile: IdentityProfile,
+    mode: "mouth" | "face",
+  ): FitTransform {
+    const currSprite = this.set[this.currSprite];
+    const currFit = this.fits[this.currSprite];
+    const currMouth = currSprite.features.mouth.center;
+    const currMouthX = currMouth.x * currFit.scale + currFit.ox;
+    const currMouthY = currMouth.y * currFit.scale + currFit.oy;
+
+    let scale: number;
+    if (mode === "mouth") {
+      const baseMouthW = computeMouthWidth(currSprite) * currFit.scale;
+      const overlayMouthW = computeMouthWidth(profile);
+      scale = baseMouthW / overlayMouthW;
+    } else {
+      scale = this.canvasFaceSize / computeFaceSize(profile);
+    }
+    const scaleX = scale * PHONEME_STRETCH_X;
+    const sMouth = profile.features.mouth.center;
+    return {
+      scale,
+      scaleX,
+      ox: currMouthX - sMouth.x * scaleX,
+      oy: currMouthY - sMouth.y * scale,
+    };
+  }
+
+  private phonemeFit(profile: IdentityProfile, key: PhonemeKey): FitTransform {
+    return this.overlayFitFor(profile, PHONEME_FIT_MODE[key]);
   }
 
   draw(params: ExpressionParams): void {
@@ -153,11 +332,21 @@ export class SpriteRenderer implements Renderer {
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, cssW, cssH);
 
-    // Motion-only params → drives "alive" micro-motion (breath, gaze, head
-    // tilt, mouth flap) without re-applying emotion deformations the sprite
-    // itself already encodes. shy gets damped head motion so it reads as
-    // bashful / introverted rather than active.
-    const motion = motionOnly(params, this.currentEmotion);
+    // Update phoneme cycle + speaking-fade. When phoneme sprites are loaded
+    // and the avatar is speaking, the lower lip warp is suppressed and a
+    // mouth-region overlay cycles through the phoneme sprites instead.
+    this.updateLipsync(dt);
+
+    // Motion-only params drive "alive" micro-motion (breath, gaze, head
+    // tilt, mouth-open warp) without re-applying emotion deformations
+    // the sprite already encodes. The warp's mouthOpen is suppressed
+    // ONLY when a forced phoneme is active (say-* test buttons): in
+    // that mode we want the artist-drawn viseme to read clearly, with
+    // no warp fighting it. During audio / manual speaking we keep the
+    // warp running so the lips physically open under the talk-sprite
+    // overlay — the two stack into a bigger, more lifelike open mouth.
+    const suppressMouthWarp = !!this.forcedPhoneme;
+    const motion = motionOnly(params, this.currentEmotion, suppressMouthWarp);
 
     // 1. Crossfade between previous and current emotion sprites. Each sprite
     //    is rendered to the offscreen canvas at full opacity first, then
@@ -166,11 +355,19 @@ export class SpriteRenderer implements Renderer {
     //    produce alpha-compounded "grid lines" along triangle edges during
     //    crossfade.
     if (this.prevSprite && this.transition < 1) {
-      this.renderToOffscreen(this.prevSprite, motion);
+      this.renderProfileToOffscreen(
+        this.set[this.prevSprite],
+        motion,
+        this.fits[this.prevSprite],
+      );
       c.globalAlpha = 1 - this.transition;
       c.drawImage(this.offscreen, 0, 0, cssW, cssH);
     }
-    this.renderToOffscreen(this.currSprite, motion);
+    this.renderProfileToOffscreen(
+      this.set[this.currSprite],
+      motion,
+      this.fits[this.currSprite],
+    );
     c.globalAlpha = this.prevSprite && this.transition < 1 ? this.transition : 1;
     c.drawImage(this.offscreen, 0, 0, cssW, cssH);
     c.globalAlpha = 1;
@@ -189,7 +386,11 @@ export class SpriteRenderer implements Renderer {
         pupilDy: 0,
         pupilScale: 1,
       };
-      this.renderToOffscreen("eyes_closed", closedMotion);
+      this.renderProfileToOffscreen(
+        this.set.eyes_closed,
+        closedMotion,
+        this.fits.eyes_closed,
+      );
       c.save();
       this.clipEyeRegions(this.set[this.currSprite], this.fits[this.currSprite]);
       c.globalAlpha = blinkAmt;
@@ -198,7 +399,51 @@ export class SpriteRenderer implements Renderer {
       c.restore();
     }
 
-    // 3. Procedural blush overlay (currently only `shy`, since it shares the
+    // 3. Mouth overlay during speech. Two paths, mutually exclusive:
+    //    a) forced phoneme — say-* test button picked a viseme; render
+    //       it directly so the user can inspect the artwork.
+    //    b) talk sprite — production speech path. A single open-mouth
+    //       sprite (exp_open) is faded in over the base by speakingFade.
+    //       The base sprite's mouth-open warp keeps running underneath,
+    //       so the lip outline animates continuously and the talk
+    //       sprite supplies the inner-mouth detail (teeth, tongue).
+    //    No cycling between visemes — the cycling produced ghost /
+    //    flicker artifacts that single-sprite cross-fade avoids.
+    if (this.speakingFade > 0.02) {
+      const overlayMotion: ExpressionParams = {
+        ...motion,
+        mouthOpen: 0,
+        mouthCurve: 0,
+        mouthWidth: 1,
+      };
+      let overlayProfile: IdentityProfile | undefined;
+      let overlayFit: FitTransform | undefined;
+      if (this.forcedPhoneme && this.phonemes?.[this.forcedPhoneme]) {
+        const pkey = this.forcedPhoneme;
+        overlayProfile = this.phonemes[pkey];
+        overlayFit = this.phonemeFit(overlayProfile!, pkey);
+      } else if (this.talkSprite) {
+        overlayProfile = this.talkSprite;
+        // Talk sprite uses face-mode fit — exp_open is drawn at natural
+        // face proportions, so matching face height (rather than mouth
+        // width) keeps it visually consistent with the base sprite.
+        overlayFit = this.overlayFitFor(this.talkSprite, "face");
+      }
+      if (overlayProfile && overlayFit) {
+        this.renderProfileToOffscreen(overlayProfile, overlayMotion, overlayFit);
+        this.featherMouthMask(
+          this.set[this.currSprite],
+          this.fits[this.currSprite],
+          overlayProfile,
+          overlayFit,
+        );
+        c.globalAlpha = this.speakingFade;
+        c.drawImage(this.offscreen, 0, 0, cssW, cssH);
+        c.globalAlpha = 1;
+      }
+    }
+
+    // 4. Procedural blush overlay (currently only `shy`, since it shares the
     //    neutral sprite). Smooth fade in/out via blushAlpha lerp.
     const blushTarget = this.currentEmotion === "shy" ? 1 : 0;
     this.blushAlpha += (blushTarget - this.blushAlpha) * Math.min(1, dt / 240);
@@ -209,19 +454,41 @@ export class SpriteRenderer implements Renderer {
     c.restore();
   }
 
-  // Render a single sprite (with mesh warp) to the shared offscreen canvas
-  // at full opacity. The caller blits this to the main canvas with whatever
-  // alpha the situation calls for. Bypasses the alpha-compounding artifact
-  // that happens when drawWarpedProfile's per-triangle clip overlaps are
-  // drawn directly with alpha < 1.
-  private renderToOffscreen(key: SpriteKey, params: ExpressionParams): void {
+  private updateLipsync(dt: number): void {
+    if (this.audioDriven) {
+      // Threshold-shaped envelope follower. Lerping the overlay alpha
+      // directly from the RMS curve (a) caps it at typical RMS peaks
+      // (~0.4-0.8 for speech) so exp_open never reaches full opacity,
+      // and (b) makes alpha pulse with every syllable, which reads as
+      // ghost / flicker. Instead we treat audio as a voice-activity
+      // gate: above the floor → speakingFade rises to 1 (overlay fully
+      // visible), below → falls to 0. Asymmetric time constants (fast
+      // attack, slow release) keep brief consonant gaps from causing
+      // the overlay to dip. The warp side keeps using raw amplitude
+      // for continuous lip-size variation (in MotionEngine).
+      const target = this.audioAmplitude > 0.05 ? 1 : 0;
+      const tc = target > this.speakingFade ? 40 : 300;
+      this.speakingFade += (target - this.speakingFade) * Math.min(1, dt / tc);
+    } else {
+      const target = this.speaking ? 1 : 0;
+      this.speakingFade += (target - this.speakingFade) * Math.min(1, dt / 90);
+    }
+  }
+
+  // Render any IdentityProfile (sprite or phoneme) to the shared offscreen
+  // canvas at full opacity. Caller blits to main canvas with desired alpha.
+  private renderProfileToOffscreen(
+    profile: IdentityProfile,
+    params: ExpressionParams,
+    fit: FitTransform,
+  ): void {
     const oc = this.offscreenCtx;
     const cssW = this.canvasW / this.dpr;
     const cssH = this.canvasH / this.dpr;
     oc.save();
     oc.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     oc.clearRect(0, 0, cssW, cssH);
-    drawWarpedProfile(oc, this.set[key], params, this.fits[key]);
+    drawWarpedProfile(oc, profile, params, fit);
     oc.restore();
   }
 
@@ -284,6 +551,112 @@ export class SpriteRenderer implements Renderer {
     }
     c.clip();
   }
+
+  // Dual-zone mouth mask. Single-blur masks force a tradeoff between
+  // hiding the base sprite's lips and hiding the phoneme→base skin tone
+  // seam: a Gaussian-blurred ellipse never has both a flat alpha=1 core
+  // *and* a wide soft outer feather. To get both we build the mask on a
+  // separate canvas in two layers:
+  //
+  //   1. Blurred OUTER ellipse — extends well into cheek/chin skin so
+  //      the seam where phoneme skin tone meets base skin tone is a wide
+  //      gradient rather than a hard line. Without this, any AI tone
+  //      drift between phoneme and base sprites is visible as a patch.
+  //   2. Sharp INNER ellipse drawn on top, no blur — restores alpha=1
+  //      across the entire base lip region so no base lip pixels can
+  //      survive in the final composite.
+  //
+  // Bounds are computed asymmetrically: the TOP of the mask is pinned to
+  // the base sprite's upper lip, while the BOTTOM extends to whichever
+  // is lower of the base's lower lip and the active phoneme's lower lip.
+  // Open visemes (exp_a) drop the jaw downward, so the mask needs to
+  // grow downward only — letting it grow upward as well would push it
+  // into the philtrum / nose area and produce visible artifacts there.
+  // Horizontal bounds use the union (rarely an issue, but cheap insurance).
+  private featherMouthMask(
+    baseProfile: IdentityProfile,
+    baseFit: FitTransform,
+    phonemeProfile?: IdentityProfile,
+    phonemeFit?: FitTransform,
+  ): void {
+    const collect = (
+      profile: IdentityProfile,
+      fit: FitTransform,
+    ): { minX: number; maxX: number; minY: number; maxY: number } => {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      const sx = fit.scaleX ?? fit.scale;
+      const sy = fit.scale;
+      const idx = [
+        ...profile.features.mouth.outerIdx,
+        ...profile.features.mouth.innerIdx,
+      ];
+      for (const i of idx) {
+        const lm = profile.landmarks[i];
+        const x = lm.x * sx + fit.ox;
+        const y = lm.y * sy + fit.oy;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      return { minX, maxX, minY, maxY };
+    };
+    const base = collect(baseProfile, baseFit);
+    const phon =
+      phonemeProfile && phonemeFit ? collect(phonemeProfile, phonemeFit) : null;
+
+    const minX = phon ? Math.min(base.minX, phon.minX) : base.minX;
+    const maxX = phon ? Math.max(base.maxX, phon.maxX) : base.maxX;
+    // Top pinned to base — no upward growth into philtrum / nose.
+    const topY = base.minY;
+    // Bottom extends to whichever is lower (phoneme's open jaw or base).
+    const bottomY = phon ? Math.max(base.maxY, phon.maxY) : base.maxY;
+
+    const mouthW = maxX - minX;
+    const mouthH = bottomY - topY;
+    const cx = (minX + maxX) / 2;
+    const cy = (topY + bottomY) / 2;
+
+    // ry covers half the asymmetric height plus a small margin. Floor of
+    // mouthW * 0.20 keeps closed visemes (exp_o) from going so tight the
+    // base lip outline at cy ± ~0.13 mouthW gets exposed.
+    const rxInner = mouthW * 0.58;
+    const ryInner = Math.max(mouthW * 0.20, mouthH * 0.55 + mouthW * 0.04);
+    const rxOuter = mouthW * 0.78;
+    const ryOuter = Math.max(mouthW * 0.32, mouthH * 0.75 + mouthW * 0.08);
+    const blurR = Math.max(8, mouthW * 0.10);
+
+    const mc = this.maskCtx;
+    const cssW = this.canvasW / this.dpr;
+    const cssH = this.canvasH / this.dpr;
+
+    mc.save();
+    mc.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    mc.clearRect(0, 0, cssW, cssH);
+    mc.fillStyle = "rgba(0,0,0,1)";
+    // Layer 1: blurred outer halo for the soft seam.
+    mc.filter = `blur(${blurR}px)`;
+    mc.beginPath();
+    mc.ellipse(cx, cy, rxOuter, ryOuter, 0, 0, Math.PI * 2);
+    mc.fill();
+    // Layer 2: sharp inner core, drawn on top so alpha is exactly 1
+    // across the lip region.
+    mc.filter = "none";
+    mc.beginPath();
+    mc.ellipse(cx, cy, rxInner, ryInner, 0, 0, Math.PI * 2);
+    mc.fill();
+    mc.restore();
+
+    const oc = this.offscreenCtx;
+    oc.save();
+    oc.setTransform(1, 0, 0, 1, 0, 0);
+    oc.globalCompositeOperation = "destination-in";
+    oc.drawImage(this.maskCanvas, 0, 0);
+    oc.restore();
+  }
 }
 
 // Map an Emotion to the sprite key used to render it. Emotions with no
@@ -299,7 +672,14 @@ function pickEmotionSprite(e: Emotion): SpriteKey {
 // Strip out emotion-driven params; keep only the "alive" motion channels
 // (gaze + head micro-motion + breathing + talking mouth flap).
 // `shy` damps head motion further so it reads as bashful / inward.
-function motionOnly(params: ExpressionParams, emotion: Emotion): ExpressionParams {
+// `suppressMouthWarp` zeroes the mouth-flap warp so the phoneme overlay
+// can take over; without this the underlying sprite's mouth would also
+// distort, fighting the artist-drawn phoneme shape on top.
+function motionOnly(
+  params: ExpressionParams,
+  emotion: Emotion,
+  suppressMouthWarp: boolean,
+): ExpressionParams {
   const headScale = emotion === "shy" ? 0.35 : 1;
   return {
     ...baseExpression,
@@ -308,11 +688,7 @@ function motionOnly(params: ExpressionParams, emotion: Emotion): ExpressionParam
     pupilScale: params.pupilScale,
     headTilt: params.headTilt * headScale,
     headBobY: params.headBobY * headScale,
-    // Talking flap. Scaled down (×0.5) for sprite mode because the warp is
-    // tearing closed-lip pixels apart — at the original Plan-2 amplitude it
-    // looks rubbery on stylised art whose face fills the frame. This still
-    // gives a visible "lips moving" cue without over-stretching.
-    mouthOpen: params.mouthOpen * 0.5,
+    mouthOpen: suppressMouthWarp ? 0 : params.mouthOpen * 0.5,
   };
 }
 
@@ -341,6 +717,17 @@ function computeFaceWidth(p: IdentityProfile): number {
   let leftX = Infinity;
   let rightX = -Infinity;
   for (const i of p.features.faceOvalIdx) {
+    const lm = p.landmarks[i];
+    leftX = Math.min(leftX, lm.x);
+    rightX = Math.max(rightX, lm.x);
+  }
+  return Math.max(1, rightX - leftX);
+}
+
+function computeMouthWidth(p: IdentityProfile): number {
+  let leftX = Infinity;
+  let rightX = -Infinity;
+  for (const i of p.features.mouth.outerIdx) {
     const lm = p.landmarks[i];
     leftX = Math.min(leftX, lm.x);
     rightX = Math.max(rightX, lm.x);

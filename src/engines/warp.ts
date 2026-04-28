@@ -12,6 +12,10 @@ export interface FitTransform {
   scale: number;
   ox: number;
   oy: number;
+  // Optional separate horizontal scale. When set, x coords use scaleX
+  // and y coords use scale — used for phoneme overlays where we want
+  // a small horizontal stretch without scaling the overlay vertically.
+  scaleX?: number;
 }
 
 export function drawWarpedProfile(
@@ -24,7 +28,8 @@ export function drawWarpedProfile(
   const tri = profile.triangles;
   const src = profile.meshVerts;
   const bitmap = profile.imageBitmap;
-  const s = fit.scale;
+  const sx = fit.scaleX ?? fit.scale;
+  const sy = fit.scale;
   const ox = fit.ox;
   const oy = fit.oy;
 
@@ -44,9 +49,9 @@ export function drawWarpedProfile(
       (sb.x - sa.x) * (sc.y - sa.y) - (sb.y - sa.y) * (sc.x - sa.x);
     if (Math.abs(srcArea) < 0.5) continue;
 
-    const da = { x: va.x * s + ox, y: va.y * s + oy };
-    const db = { x: vb.x * s + ox, y: vb.y * s + oy };
-    const dc = { x: vc.x * s + ox, y: vc.y * s + oy };
+    const da = { x: va.x * sx + ox, y: va.y * sy + oy };
+    const db = { x: vb.x * sx + ox, y: vb.y * sy + oy };
+    const dc = { x: vc.x * sx + ox, y: vc.y * sy + oy };
 
     const m = affine(sa, sb, sc, da, db, dc);
     if (!m) continue;
